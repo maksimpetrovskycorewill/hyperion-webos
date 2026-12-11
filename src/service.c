@@ -45,7 +45,7 @@ static void histogram_exited(GPid pid, gint status, gpointer data)
     service->histogram_pid = 0;
     if (WIFEXITED(status) && WEXITSTATUS(status) == HISTOGRAM_UNAVAILABLE)
         return;
-    if (service->running && service->netflix_foreground && service->settings->lg_b1_histogram) {
+    if (service->running && service->histogram_app && service->settings->lg_b1_histogram) {
         if (status == 0) {
             service->histogram_retry = g_idle_add(histogram_retry, service);
         } else {
@@ -65,7 +65,7 @@ static void histogram_child_setup(gpointer data)
 static void histogram_start(service_t* service)
 {
     settings_t* settings = service->settings;
-    if (!service->running || !service->netflix_foreground || !settings->lg_b1_histogram ||
+    if (!service->running || !service->histogram_app || !settings->lg_b1_histogram ||
         service->histogram_pid || service->histogram_retry)
         return;
     if (access(HISTOGRAM_WORKER, R_OK) != 0 || access("/usr/bin/python2.7", X_OK) != 0 ||
@@ -83,7 +83,7 @@ static void histogram_start(service_t* service)
     const char* host = settings->unix_socket || !settings->address[0] ? "127.0.0.1" : settings->address;
     const gchar* arguments[] = {
         "/bin/nice", "-n", "5", "/usr/bin/python2.7", "-u",
-        HISTOGRAM_WORKER, host, port, instance, priority, NULL
+        HISTOGRAM_WORKER, host, port, instance, priority, service->histogram_app, NULL
     };
     GError* error = NULL;
     if (!g_spawn_async(NULL, (gchar**)arguments, NULL, G_SPAWN_DO_NOT_REAP_CHILD,
@@ -105,6 +105,16 @@ static void histogram_stop(service_t* service)
         kill(service->histogram_pid, SIGTERM);
 }
 
+static const char* histogram_app(const char* foreground)
+{
+    static const char* const supported[] = { "netflix", "com.disney.disneyplus-prod" };
+    for (size_t i = 0; i < G_N_ELEMENTS(supported); i++) {
+        if (strcmp(foreground, supported[i]) == 0)
+            return supported[i];
+    }
+    return NULL;
+}
+
 static bool foreground_callback(LSHandle* sh __attribute__((unused)), LSMessage* msg, void* data)
 {
     service_t* service = data;
@@ -114,12 +124,13 @@ static bool foreground_callback(LSHandle* sh __attribute__((unused)), LSMessage*
     jvalue_ref app = jis_null(parsed) ? jnull() : jobject_get(parsed, j_cstr_to_buffer("appId"));
     if (jis_string(app)) {
         raw_buffer name = jstring_get(app);
-        service->netflix_foreground = strcmp(name.m_str, "netflix") == 0;
+        const char* selected = histogram_app(name.m_str);
         jstring_free_buffer(name);
-        if (service->netflix_foreground)
-            histogram_start(service);
-        else
+        if (service->histogram_app != selected) {
             histogram_stop(service);
+            service->histogram_app = selected;
+        }
+        histogram_start(service);
     }
     j_release(&parsed);
     return true;

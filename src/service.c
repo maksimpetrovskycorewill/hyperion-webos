@@ -8,8 +8,11 @@
 #include "version.h"
 #include <errno.h>
 #include <luna-service2/lunaservice.h>
+#include <signal.h>
 #include <stdio.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 // This is a deprecated symbol present in meta-lg-webos-ndk but missing in
@@ -21,6 +24,106 @@
 extern bool LSRegisterPubPriv(const char* name, LSHandle** sh,
     bool public_bus,
     LSError* lserror) __attribute__((weak));
+
+#define HISTOGRAM_WORKER "/media/developer/apps/usr/palm/services/org.webosbrew.piccap.service/lg-b1-histogram.py"
+#define HISTOGRAM_UNAVAILABLE 78
+
+static void histogram_start(service_t* service);
+
+static gboolean histogram_retry(gpointer data)
+{
+    service_t* service = data;
+    service->histogram_retry = 0;
+    histogram_start(service);
+    return G_SOURCE_REMOVE;
+}
+
+static void histogram_exited(GPid pid, gint status, gpointer data)
+{
+    service_t* service = data;
+    g_spawn_close_pid(pid);
+    service->histogram_pid = 0;
+    if (WIFEXITED(status) && WEXITSTATUS(status) == HISTOGRAM_UNAVAILABLE)
+        return;
+    if (service->running && service->netflix_foreground && service->settings->lg_b1_histogram) {
+        if (status == 0) {
+            service->histogram_retry = g_idle_add(histogram_retry, service);
+        } else {
+            WARN("LG B1 histogram worker exited (%d)", status);
+            service->histogram_retry = g_timeout_add_seconds(3, histogram_retry, service);
+        }
+    }
+}
+
+static void histogram_child_setup(gpointer data)
+{
+    pid_t parent = GPOINTER_TO_INT(data);
+    if (prctl(PR_SET_PDEATHSIG, SIGTERM) != 0 || getppid() != parent)
+        _exit(1);
+}
+
+static void histogram_start(service_t* service)
+{
+    settings_t* settings = service->settings;
+    if (!service->running || !service->netflix_foreground || !settings->lg_b1_histogram ||
+        service->histogram_pid || service->histogram_retry)
+        return;
+    if (access(HISTOGRAM_WORKER, R_OK) != 0 || access("/usr/bin/python2.7", X_OK) != 0 ||
+        settings->lg_b1_instance < 0 || settings->lg_b1_instance > 254 ||
+        settings->lg_b1_json_port < 1 || settings->lg_b1_json_port > 65535 ||
+        settings->priority < 2 || settings->priority > 254) {
+        WARN("LG B1 histogram worker or its settings are unavailable");
+        return;
+    }
+
+    char port[16], instance[16], priority[16];
+    snprintf(port, sizeof(port), "%d", settings->lg_b1_json_port);
+    snprintf(instance, sizeof(instance), "%d", settings->lg_b1_instance);
+    snprintf(priority, sizeof(priority), "%d", settings->priority - 1);
+    const char* host = settings->unix_socket || !settings->address[0] ? "127.0.0.1" : settings->address;
+    const gchar* arguments[] = {
+        "/bin/nice", "-n", "5", "/usr/bin/python2.7", "-u",
+        HISTOGRAM_WORKER, host, port, instance, priority, NULL
+    };
+    GError* error = NULL;
+    if (!g_spawn_async(NULL, (gchar**)arguments, NULL, G_SPAWN_DO_NOT_REAP_CHILD,
+            histogram_child_setup, GINT_TO_POINTER(getpid()), &service->histogram_pid, &error)) {
+        WARN("Could not start LG B1 histogram worker: %s", error->message);
+        g_error_free(error);
+        return;
+    }
+    g_child_watch_add(service->histogram_pid, histogram_exited, service);
+}
+
+static void histogram_stop(service_t* service)
+{
+    if (service->histogram_retry) {
+        g_source_remove(service->histogram_retry);
+        service->histogram_retry = 0;
+    }
+    if (service->histogram_pid)
+        kill(service->histogram_pid, SIGTERM);
+}
+
+static bool foreground_callback(LSHandle* sh __attribute__((unused)), LSMessage* msg, void* data)
+{
+    service_t* service = data;
+    JSchemaInfo schema;
+    jschema_info_init(&schema, jschema_all(), NULL, NULL);
+    jvalue_ref parsed = jdom_parse(j_cstr_to_buffer(LSMessageGetPayload(msg)), DOMOPT_NOOPT, &schema);
+    jvalue_ref app = jis_null(parsed) ? jnull() : jobject_get(parsed, j_cstr_to_buffer("appId"));
+    if (jis_string(app)) {
+        raw_buffer name = jstring_get(app);
+        service->netflix_foreground = strcmp(name.m_str, "netflix") == 0;
+        jstring_free_buffer(name);
+        if (service->netflix_foreground)
+            histogram_start(service);
+        else
+            histogram_stop(service);
+    }
+    j_release(&parsed);
+    return true;
+}
 
 void* connection_loop(void* data)
 {
@@ -198,6 +301,7 @@ int service_start(service_t* service)
         service->running = false;
         return -1;
     }
+    histogram_start(service);
     return 0;
 }
 
@@ -206,6 +310,7 @@ int service_stop(service_t* service)
     if (!service->running) {
         return 1;
     }
+    histogram_stop(service);
 
     service->connection_loop_running = false;
     unicapture_stop(&service->unicapture);
@@ -266,6 +371,7 @@ bool service_method_status(LSHandle* sh, LSMessage* msg, void* data)
     jobject_set(jobj, j_cstr_to_buffer("uiBackend"), service->ui_backend.name ? jstring_create(service->ui_backend.name) : jnull());
     jobject_set(jobj, j_cstr_to_buffer("uiRunning"), jboolean_create(service->unicapture.ui_capture_running));
     jobject_set(jobj, j_cstr_to_buffer("framerate"), jnumber_create_f64(service->unicapture.metrics.framerate));
+    jobject_set(jobj, j_cstr_to_buffer("lgB1HistogramRunning"), jboolean_create(service->histogram_pid != 0));
 
     LSMessageReply(sh, msg, jvalue_tostring_simple(jobj), &lserror);
 
@@ -545,6 +651,10 @@ int service_register(service_t* service, GMainLoop* loop)
     LSCategorySetData(handle, "/", service, &lserror);
 
     LSGmainAttach(handle, loop, &lserror);
+
+    if (!LSCall(handle, "luna://com.webos.applicationManager/getForegroundAppInfo", "{\"subscribe\":true}", foreground_callback, service, NULL, &lserror)) {
+        WARN("Foreground app monitoring call failed: %s", lserror.message);
+    }
 
     if (!LSCall(handle, "luna://com.webos.service.tvpower/power/getPowerState", "{\"subscribe\":true}", power_callback, (void*)service, NULL, &lserror)) {
         WARN("Power state monitoring call failed: %s", lserror.message);

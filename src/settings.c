@@ -26,6 +26,9 @@ void settings_init(settings_t* settings)
     settings->no_powerstate = false;
 
     settings->dump_frames = false;
+    settings->lg_b1_histogram = false;
+    settings->lg_b1_instance = 0;
+    settings->lg_b1_json_port = 19444;
 }
 
 int settings_load_json(settings_t* settings, jvalue_ref source)
@@ -84,6 +87,13 @@ int settings_load_json(settings_t* settings, jvalue_ref source)
     if ((value = jobject_get(source, j_cstr_to_buffer("nopowerstate"))) && jis_boolean(value))
         jboolean_get(value, &settings->no_powerstate);
 
+    if ((value = jobject_get(source, j_cstr_to_buffer("lgB1Histogram"))) && jis_boolean(value))
+        jboolean_get(value, &settings->lg_b1_histogram);
+    if ((value = jobject_get(source, j_cstr_to_buffer("lgB1Instance"))) && jis_number(value))
+        jnumber_get_i32(value, &settings->lg_b1_instance);
+    if ((value = jobject_get(source, j_cstr_to_buffer("lgB1JsonPort"))) && jis_number(value))
+        jnumber_get_i32(value, &settings->lg_b1_json_port);
+
     return 0;
 }
 
@@ -110,6 +120,9 @@ int settings_save_json(settings_t* settings, jvalue_ref target)
 
     jobject_set(target, j_cstr_to_buffer("nohdr"), jboolean_create(settings->no_hdr));
     jobject_set(target, j_cstr_to_buffer("nopowerstate"), jboolean_create(settings->no_powerstate));
+    jobject_set(target, j_cstr_to_buffer("lgB1Histogram"), jboolean_create(settings->lg_b1_histogram));
+    jobject_set(target, j_cstr_to_buffer("lgB1Instance"), jnumber_create_i32(settings->lg_b1_instance));
+    jobject_set(target, j_cstr_to_buffer("lgB1JsonPort"), jnumber_create_i32(settings->lg_b1_json_port));
 
     return 0;
 }

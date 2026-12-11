@@ -32,6 +32,10 @@ typedef struct _settings_t {
 
     bool no_hdr;
     bool no_powerstate;
+
+    bool lg_b1_histogram;
+    int lg_b1_instance;
+    int lg_b1_json_port;
 } settings_t;
 
 void settings_init(settings_t*);

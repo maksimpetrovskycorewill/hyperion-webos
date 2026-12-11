@@ -107,7 +107,13 @@ static void histogram_stop(service_t* service)
 
 static const char* histogram_app(const char* foreground)
 {
-    static const char* const supported[] = { "netflix", "com.disney.disneyplus-prod" };
+    static const char* const supported[] = {
+        "netflix",
+        "com.disney.disneyplus-prod",
+        "org.slopos.launcher",
+        "com.webos.app.screensaver",
+        "org.rchalaaa.webos.custom-screensaver",
+    };
     for (size_t i = 0; i < G_N_ELEMENTS(supported); i++) {
         if (strcmp(foreground, supported[i]) == 0)
             return supported[i];

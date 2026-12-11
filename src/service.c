@@ -30,6 +30,26 @@ extern bool LSRegisterPubPriv(const char* name, LSHandle** sh,
 
 static void histogram_start(service_t* service);
 
+static bool uses_histograms(service_t* service)
+{
+    settings_t* settings = service->settings;
+    if (!service->foreground_app || !service->foreground_app[0] || settings->source_mode == SOURCE_CAPTURE)
+        return false;
+    if (settings->source_mode == SOURCE_HISTOGRAMS)
+        return true;
+
+    gchar** apps = g_strsplit(settings->lg_b1_apps, ",", -1);
+    bool selected = false;
+    for (gchar** app = apps; *app; app++) {
+        if (strcmp(g_strstrip(*app), service->foreground_app) == 0) {
+            selected = true;
+            break;
+        }
+    }
+    g_strfreev(apps);
+    return selected;
+}
+
 static gboolean histogram_retry(gpointer data)
 {
     service_t* service = data;
@@ -45,7 +65,7 @@ static void histogram_exited(GPid pid, gint status, gpointer data)
     service->histogram_pid = 0;
     if (WIFEXITED(status) && WEXITSTATUS(status) == HISTOGRAM_UNAVAILABLE)
         return;
-    if (service->running && service->histogram_app && service->settings->lg_b1_histogram) {
+    if (service->running && uses_histograms(service)) {
         if (status == 0) {
             service->histogram_retry = g_idle_add(histogram_retry, service);
         } else {
@@ -65,8 +85,7 @@ static void histogram_child_setup(gpointer data)
 static void histogram_start(service_t* service)
 {
     settings_t* settings = service->settings;
-    if (!service->running || !service->histogram_app || !settings->lg_b1_histogram ||
-        service->histogram_pid || service->histogram_retry)
+    if (!service->running || service->histogram_pid || service->histogram_retry || !uses_histograms(service))
         return;
     if (access(HISTOGRAM_WORKER, R_OK) != 0 || access("/usr/bin/python2.7", X_OK) != 0 ||
         settings->lg_b1_instance < 0 || settings->lg_b1_instance > 254 ||
@@ -83,7 +102,7 @@ static void histogram_start(service_t* service)
     const char* host = settings->unix_socket || !settings->address[0] ? "127.0.0.1" : settings->address;
     const gchar* arguments[] = {
         "/bin/nice", "-n", "5", "/usr/bin/python2.7", "-u",
-        HISTOGRAM_WORKER, host, port, instance, priority, service->histogram_app, NULL
+        HISTOGRAM_WORKER, host, port, instance, priority, service->foreground_app, NULL
     };
     GError* error = NULL;
     if (!g_spawn_async(NULL, (gchar**)arguments, NULL, G_SPAWN_DO_NOT_REAP_CHILD,
@@ -105,22 +124,6 @@ static void histogram_stop(service_t* service)
         kill(service->histogram_pid, SIGTERM);
 }
 
-static const char* histogram_app(const char* foreground)
-{
-    static const char* const supported[] = {
-        "netflix",
-        "com.disney.disneyplus-prod",
-        "org.slopos.launcher",
-        "com.webos.app.screensaver",
-        "org.rchalaaa.webos.custom-screensaver",
-    };
-    for (size_t i = 0; i < G_N_ELEMENTS(supported); i++) {
-        if (strcmp(foreground, supported[i]) == 0)
-            return supported[i];
-    }
-    return NULL;
-}
-
 static bool foreground_callback(LSHandle* sh __attribute__((unused)), LSMessage* msg, void* data)
 {
     service_t* service = data;
@@ -130,12 +133,12 @@ static bool foreground_callback(LSHandle* sh __attribute__((unused)), LSMessage*
     jvalue_ref app = jis_null(parsed) ? jnull() : jobject_get(parsed, j_cstr_to_buffer("appId"));
     if (jis_string(app)) {
         raw_buffer name = jstring_get(app);
-        const char* selected = histogram_app(name.m_str);
-        jstring_free_buffer(name);
-        if (service->histogram_app != selected) {
+        if (g_strcmp0(service->foreground_app, name.m_str) != 0) {
             histogram_stop(service);
-            service->histogram_app = selected;
+            g_free(service->foreground_app);
+            service->foreground_app = g_strdup(name.m_str);
         }
+        jstring_free_buffer(name);
         histogram_start(service);
     }
     j_release(&parsed);
@@ -210,7 +213,8 @@ int service_init(service_t* service, settings_t* settings)
     service->unicapture.callback_data = (void*)service;
     service->unicapture.dump_frames = settings->dump_frames;
 
-    service_init_backends(service);
+    if (settings->source_mode != SOURCE_HISTOGRAMS)
+        service_init_backends(service);
 
     return 0;
 }
@@ -301,9 +305,13 @@ int service_start(service_t* service)
         return 1;
     }
 
-    service_init_backends(service);
-
     service->running = true;
+    if (service->settings->source_mode == SOURCE_HISTOGRAMS) {
+        histogram_start(service);
+        return 0;
+    }
+
+    service_init_backends(service);
     int res = unicapture_start(&service->unicapture);
 
     if (res != 0) {
@@ -329,10 +337,12 @@ int service_stop(service_t* service)
     }
     histogram_stop(service);
 
-    service->connection_loop_running = false;
-    unicapture_stop(&service->unicapture);
-    pthread_join(service->connection_thread, NULL);
     service->running = false;
+    if (service->connection_loop_running) {
+        service->connection_loop_running = false;
+        unicapture_stop(&service->unicapture);
+        pthread_join(service->connection_thread, NULL);
+    }
 
     service_destroy_backends(service);
 
@@ -389,6 +399,7 @@ bool service_method_status(LSHandle* sh, LSMessage* msg, void* data)
     jobject_set(jobj, j_cstr_to_buffer("uiRunning"), jboolean_create(service->unicapture.ui_capture_running));
     jobject_set(jobj, j_cstr_to_buffer("framerate"), jnumber_create_f64(service->unicapture.metrics.framerate));
     jobject_set(jobj, j_cstr_to_buffer("lgB1HistogramRunning"), jboolean_create(service->histogram_pid != 0));
+    jobject_set(jobj, j_cstr_to_buffer("sourceMode"), jstring_create(settings_source_mode_name(service->settings->source_mode)));
 
     LSMessageReply(sh, msg, jvalue_tostring_simple(jobj), &lserror);
 

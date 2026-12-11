@@ -11,7 +11,7 @@ typedef struct {
     bool running;
     bool connected;
     bool power_paused;
-    const char* histogram_app;
+    char* foreground_app;
     GPid histogram_pid;
     guint histogram_retry;
 

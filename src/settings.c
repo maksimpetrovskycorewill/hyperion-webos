@@ -1,6 +1,13 @@
 #include "settings.h"
 #include <stdio.h>
 
+static const char* const source_mode_names[] = { "capture", "hybrid", "histograms" };
+
+const char* settings_source_mode_name(source_mode_t mode)
+{
+    return source_mode_names[mode];
+}
+
 void settings_init(settings_t* settings)
 {
     settings->ui_backend = strdup("auto");
@@ -26,7 +33,9 @@ void settings_init(settings_t* settings)
     settings->no_powerstate = false;
 
     settings->dump_frames = false;
-    settings->lg_b1_histogram = false;
+    settings->source_mode = SOURCE_CAPTURE;
+    settings->lg_b1_apps = strdup("netflix,com.disney.disneyplus-prod,org.slopos.launcher,"
+        "com.webos.app.screensaver,org.rchalaaa.webos.custom-screensaver");
     settings->lg_b1_instance = 0;
     settings->lg_b1_json_port = 19444;
 }
@@ -34,6 +43,26 @@ void settings_init(settings_t* settings)
 int settings_load_json(settings_t* settings, jvalue_ref source)
 {
     jvalue_ref value;
+
+    value = jobject_get(source, j_cstr_to_buffer("sourceMode"));
+    if (jis_string(value)) {
+        raw_buffer str = jstring_get(value);
+        bool valid = false;
+        for (size_t i = 0; i < sizeof(source_mode_names) / sizeof(*source_mode_names); i++) {
+            if (strcmp(str.m_str, source_mode_names[i]) == 0) {
+                settings->source_mode = (source_mode_t)i;
+                valid = true;
+                break;
+            }
+        }
+        jstring_free_buffer(str);
+        if (!valid)
+            return -1;
+    } else if ((value = jobject_get(source, j_cstr_to_buffer("lgB1Histogram"))) && jis_boolean(value)) {
+        bool enabled = false;
+        jboolean_get(value, &enabled);
+        settings->source_mode = enabled ? SOURCE_HYBRID : SOURCE_CAPTURE;
+    }
 
     if ((value = jobject_get(source, j_cstr_to_buffer("backend"))) && jis_string(value)) {
         free(settings->video_backend);
@@ -87,8 +116,12 @@ int settings_load_json(settings_t* settings, jvalue_ref source)
     if ((value = jobject_get(source, j_cstr_to_buffer("nopowerstate"))) && jis_boolean(value))
         jboolean_get(value, &settings->no_powerstate);
 
-    if ((value = jobject_get(source, j_cstr_to_buffer("lgB1Histogram"))) && jis_boolean(value))
-        jboolean_get(value, &settings->lg_b1_histogram);
+    if ((value = jobject_get(source, j_cstr_to_buffer("lgB1Apps"))) && jis_string(value)) {
+        raw_buffer str = jstring_get(value);
+        free(settings->lg_b1_apps);
+        settings->lg_b1_apps = strdup(str.m_str);
+        jstring_free_buffer(str);
+    }
     if ((value = jobject_get(source, j_cstr_to_buffer("lgB1Instance"))) && jis_number(value))
         jnumber_get_i32(value, &settings->lg_b1_instance);
     if ((value = jobject_get(source, j_cstr_to_buffer("lgB1JsonPort"))) && jis_number(value))
@@ -120,7 +153,9 @@ int settings_save_json(settings_t* settings, jvalue_ref target)
 
     jobject_set(target, j_cstr_to_buffer("nohdr"), jboolean_create(settings->no_hdr));
     jobject_set(target, j_cstr_to_buffer("nopowerstate"), jboolean_create(settings->no_powerstate));
-    jobject_set(target, j_cstr_to_buffer("lgB1Histogram"), jboolean_create(settings->lg_b1_histogram));
+    jobject_set(target, j_cstr_to_buffer("sourceMode"), jstring_create(settings_source_mode_name(settings->source_mode)));
+    jobject_set(target, j_cstr_to_buffer("lgB1Histogram"), jboolean_create(settings->source_mode != SOURCE_CAPTURE));
+    jobject_set(target, j_cstr_to_buffer("lgB1Apps"), jstring_create(settings->lg_b1_apps));
     jobject_set(target, j_cstr_to_buffer("lgB1Instance"), jnumber_create_i32(settings->lg_b1_instance));
     jobject_set(target, j_cstr_to_buffer("lgB1JsonPort"), jnumber_create_i32(settings->lg_b1_json_port));
 

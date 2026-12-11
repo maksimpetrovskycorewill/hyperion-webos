@@ -5,6 +5,12 @@
 
 #define SETTINGS_PERSISTENCE_PATH "/media/developer/apps/usr/palm/services/org.webosbrew.piccap.service/config.json"
 
+typedef enum {
+    SOURCE_CAPTURE,
+    SOURCE_HYBRID,
+    SOURCE_HISTOGRAMS
+} source_mode_t;
+
 // Settings stored in config.json file
 
 typedef struct _settings_t {
@@ -33,12 +39,14 @@ typedef struct _settings_t {
     bool no_hdr;
     bool no_powerstate;
 
-    bool lg_b1_histogram;
+    source_mode_t source_mode;
+    char* lg_b1_apps;
     int lg_b1_instance;
     int lg_b1_json_port;
 } settings_t;
 
 void settings_init(settings_t*);
+const char* settings_source_mode_name(source_mode_t mode);
 
 int settings_load_json(settings_t* settings, jvalue_ref source);
 int settings_save_json(settings_t* settings, jvalue_ref target);
